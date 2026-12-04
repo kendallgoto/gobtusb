@@ -47,6 +47,8 @@ type hciDevice struct {
 	notifyMu sync.Mutex
 	notify   map[uint16]func([]byte) // callbacks by characteristic value handle
 
+	l2cap *l2capMux // connection-oriented channels
+
 	disc     chan struct{} // closed on disconnection
 	discOnce sync.Once
 
@@ -65,6 +67,12 @@ func newHCIDevice(a *hciAdapter, handle uint16, addr Address, peerType uint8, pe
 		disc:     make(chan struct{}),
 	}
 	d.mtu.Store(hci.DefaultMTU)
+	d.l2cap = newL2CAPMux(l2capLink{
+		send:      func(cid uint16, pdu []byte) error { return a.sendL2CAP(handle, cid, pdu) },
+		secure:    d.secure,
+		encrypted: d.encrypted.Load,
+		logf:      a.logf,
+	})
 	return d
 }
 
@@ -175,10 +183,11 @@ func (d *hciDevice) dispatchNotify(handle uint16, value []byte) {
 	}
 }
 
-// markDisconnected unblocks any in-flight request after a disconnection and
-// closes the device's Disconnected channel.
+// markDisconnected unblocks any in-flight request after a disconnection, ends
+// the device's L2CAP channels, and closes its Disconnected channel.
 func (d *hciDevice) markDisconnected() {
 	d.deliverResponse(nil)
+	d.l2cap.shutdown(d.notConnected())
 	d.discOnce.Do(func() { close(d.disc) })
 }
 
@@ -635,3 +644,8 @@ func (d *hciDevice) encrypt(ltk [16]byte) error {
 		return errors.New("enable encryption: timed out")
 	}
 }
+
+var _ WriteSizer = (*hciDevice)(nil)
+
+// MaxWriteLength is the largest value one ATT PDU carries: ATT_MTU − 3.
+func (d *hciDevice) MaxWriteLength() int { return d.attMTU() - 3 }

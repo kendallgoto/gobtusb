@@ -218,3 +218,13 @@ func fromCBUUID(u cbgo.UUID) UUID {
 	g, _ := ParseUUID(u.String())
 	return g
 }
+
+var _ WriteSizer = (*coreBluetoothDevice)(nil)
+
+// MaxWriteLength is the largest value one ATT PDU carries on this link. It is
+// CoreBluetooth's write-without-response limit (ATT_MTU − 3): the
+// with-response limit is larger only because CoreBluetooth splits longer
+// writes into prepared writes.
+func (d *coreBluetoothDevice) MaxWriteLength() int {
+	return d.prph.MaximumWriteValueLength(false)
+}

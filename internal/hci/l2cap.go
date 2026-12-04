@@ -7,22 +7,150 @@ const (
 	CIDATT      = 0x0004
 	CIDLESignal = 0x0005
 	CIDSecurity = 0x0006
+
+	// Dynamically allocated channels on an LE link.
+	CIDDynamicFirst = 0x0040
+	CIDDynamicLast  = 0x007F
 )
 
 // L2CAP LE command codes (3.A.4)
 const (
+	SigCommandReject           = 0x01
+	SigDisconnectionRequest    = 0x06
+	SigDisconnectionResponse   = 0x07
 	SigConnParamUpdateRequest  = 0x12
 	SigConnParamUpdateResponse = 0x13
+	SigLECreditConnRequest     = 0x14
+	SigLECreditConnResponse    = 0x15
+	SigFlowControlCredit       = 0x16
+	SigCreditConnResponse      = 0x18 // enhanced credit-based channels: not supported,
+	SigCreditReconfigResponse  = 0x1A // named only to tell responses from requests
 )
+
+// Command Reject reasons (3.A.4.1)
+const (
+	RejectNotUnderstood = 0x0000
+	RejectInvalidCID    = 0x0002
+)
+
+// LE Credit Based Connection Response results (3.A.4.23)
+const (
+	LECreditSuccess                    = 0x0000
+	LECreditSPSMNotSupported           = 0x0002
+	LECreditInsufficientAuthentication = 0x0005
+	LECreditInsufficientEncKeySize     = 0x0007
+	LECreditInsufficientEncryption     = 0x0008
+)
+
+// Limits of LE credit-based flow control mode (3.A.4.22, 3.A.10.1)
+const (
+	LECreditMinMTU     = 23
+	LECreditMinMPS     = 23
+	LECreditMaxMPS     = 65533
+	LECreditMaxCredits = 65535
+)
+
+// LECreditResultName names an LE Credit Based Connection Response result.
+func LECreditResultName(result uint16) string {
+	if s, ok := map[uint16]string{
+		0x0000: "success",
+		0x0002: "SPSM not supported",
+		0x0004: "no resources available",
+		0x0005: "insufficient authentication",
+		0x0006: "insufficient authorization",
+		0x0007: "encryption key size too short",
+		0x0008: "insufficient encryption",
+		0x0009: "invalid source CID",
+		0x000A: "source CID already allocated",
+		0x000B: "unacceptable parameters",
+	}[result]; ok {
+		return s
+	}
+	return "unknown result"
+}
+
+// Signal is one command on the LE signaling channel (3.A.4): a C-frame there
+// carries exactly one.
+type Signal struct {
+	Code byte
+	ID   byte   // matches a response to its request
+	Data []byte // the command's fields
+}
+
+// ParseSignal parses the payload of a frame on the LE signaling channel.
+func ParseSignal(pdu []byte) (Signal, error) {
+	if len(pdu) < 4 || int(binary.LittleEndian.Uint16(pdu[2:4])) != len(pdu)-4 {
+		return Signal{}, ErrShortPacket
+	}
+	return Signal{Code: pdu[0], ID: pdu[1], Data: pdu[4:]}, nil
+}
+
+// Fields decodes the command's first n fields, all of which are 16 bits wide
+// in the commands used here. It reports false if the command is too short.
+func (s Signal) Fields(n int) ([]uint16, bool) {
+	if len(s.Data) < 2*n {
+		return nil, false
+	}
+	out := make([]uint16, n)
+	for i := range out {
+		out[i] = binary.LittleEndian.Uint16(s.Data[2*i:])
+	}
+	return out, true
+}
+
+// signal builds a signaling command from its 16-bit fields.
+func signal(code, identifier byte, fields ...uint16) []byte {
+	p := make([]byte, 4, 4+2*len(fields))
+	p[0] = code
+	p[1] = identifier
+	binary.LittleEndian.PutUint16(p[2:4], uint16(2*len(fields)))
+	for _, f := range fields {
+		p = binary.LittleEndian.AppendUint16(p, f)
+	}
+	return p
+}
 
 // ConnParamUpdateResponse builds an L2CAP Connection Parameter Update Response
 func ConnParamUpdateResponse(identifier byte, result uint16) []byte {
-	p := make([]byte, 6)
-	p[0] = SigConnParamUpdateResponse
-	p[1] = identifier
-	binary.LittleEndian.PutUint16(p[2:4], 2) // payload length
-	binary.LittleEndian.PutUint16(p[4:6], result)
-	return p
+	return signal(SigConnParamUpdateResponse, identifier, result)
+}
+
+// CommandReject builds an L2CAP Command Reject Response. For RejectInvalidCID,
+// data is the rejected channel's local and remote CID.
+func CommandReject(identifier byte, reason uint16, data ...uint16) []byte {
+	return signal(SigCommandReject, identifier, append([]uint16{reason}, data...)...)
+}
+
+// LECreditConnRequest builds an L2CAP LE Credit Based Connection Request for
+// a channel to the peer's server on spsm. scid is the requester's endpoint;
+// mtu, mps and credits describe what it is prepared to receive: the largest
+// SDU, the largest K-frame payload, and how many K-frames to begin with.
+func LECreditConnRequest(identifier byte, spsm, scid, mtu, mps, credits uint16) []byte {
+	return signal(SigLECreditConnRequest, identifier, spsm, scid, mtu, mps, credits)
+}
+
+// LECreditConnResponse builds an L2CAP LE Credit Based Connection Response,
+// the responder's counterpart of the request's fields followed by the result.
+func LECreditConnResponse(identifier byte, dcid, mtu, mps, credits, result uint16) []byte {
+	return signal(SigLECreditConnResponse, identifier, dcid, mtu, mps, credits, result)
+}
+
+// FlowControlCredit builds an L2CAP Flow Control Credit Indication, allowing
+// the peer to send credits more K-frames. cid is the sender's own endpoint.
+func FlowControlCredit(identifier byte, cid, credits uint16) []byte {
+	return signal(SigFlowControlCredit, identifier, cid, credits)
+}
+
+// DisconnectionRequest builds an L2CAP Disconnection Request for the channel
+// whose endpoint is dcid at the receiver and scid at the sender.
+func DisconnectionRequest(identifier byte, dcid, scid uint16) []byte {
+	return signal(SigDisconnectionRequest, identifier, dcid, scid)
+}
+
+// DisconnectionResponse builds an L2CAP Disconnection Response, echoing the
+// request's CIDs.
+func DisconnectionResponse(identifier byte, dcid, scid uint16) []byte {
+	return signal(SigDisconnectionResponse, identifier, dcid, scid)
 }
 
 // ACL packet boundary flags (3.A.3.3.2)

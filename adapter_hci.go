@@ -71,6 +71,7 @@ type hciAdapter struct {
 
 	aclMaxData int           // controller's max ACL data bytes per packet
 	aclSem     chan struct{} // in-flight ACL packets, capped at the controller's buffer count
+	aclTxMu    sync.Mutex    // keeps the fragments of one L2CAP frame together
 
 	scanMu sync.Mutex
 	scan   *hciScanSession // in-progress scan, if any
@@ -686,6 +687,10 @@ func (a *hciAdapter) aclLoop(ctx context.Context) {
 			a.handleSignaling(frag.Handle, payload)
 		case hci.CIDSecurity:
 			a.dispatchSMP(frag.Handle, payload)
+		default:
+			if dev := a.device(frag.Handle); dev != nil && cid >= hci.CIDDynamicFirst {
+				dev.l2cap.handleData(cid, payload)
+			}
 		}
 	}
 }
@@ -712,9 +717,16 @@ func (a *hciAdapter) releaseCredits(n int) {
 }
 
 // handleSignaling answers L2CAP signaling the peripheral sends to a central,
-// accepting connection-parameter-update requests.
+// accepting connection-parameter-update requests. Everything else concerns
+// the device's connection-oriented channels.
 func (a *hciAdapter) handleSignaling(handle uint16, pdu []byte) {
-	if len(pdu) < 2 || pdu[0] != hci.SigConnParamUpdateRequest {
+	if len(pdu) < 2 {
+		return
+	}
+	if pdu[0] != hci.SigConnParamUpdateRequest {
+		if dev := a.device(handle); dev != nil {
+			dev.l2cap.handleSignal(pdu)
+		}
 		return
 	}
 	if len(pdu) >= 12 {
@@ -816,9 +828,12 @@ func (a *hciAdapter) sendACL(handle uint16, payload []byte) error {
 
 // sendL2CAP frames an L2CAP payload on the given channel, fragments it to the
 // controller's ACL buffer size, and writes the packets to the controller,
-// honoring its buffer count. The USB bulk transport omits the packet-type
-// indicator, so it is stripped.
+// honoring its buffer count. Frames are sent one at a time: the fragments of
+// two frames on a connection may not interleave. The USB bulk transport omits
+// the packet-type indicator, so it is stripped.
 func (a *hciAdapter) sendL2CAP(handle, cid uint16, payload []byte) error {
+	a.aclTxMu.Lock()
+	defer a.aclTxMu.Unlock()
 	for _, pkt := range hci.FragmentACL(handle, cid, payload, a.aclMaxData) {
 		a.acquireCredit()
 		if _, err := a.aclOut.Write(pkt[1:]); err != nil {

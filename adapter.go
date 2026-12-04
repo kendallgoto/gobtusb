@@ -1,6 +1,9 @@
 package gobtusb
 
-import "context"
+import (
+	"context"
+	"io"
+)
 
 // Adapter is a generic BLE controller as a central.
 // Depending on the backend used, generate a specific one e.g. DefaultAdapter()
@@ -41,6 +44,35 @@ type Device interface {
 	// Disconnected returns a channel that is closed when the connection to the
 	// peripheral is lost.
 	Disconnected() <-chan struct{}
+}
+
+// WriteSizer is implemented by a [Device] that can report the largest value one
+// GATT write carries in a single ATT PDU: ATT_MTU − 3 for the negotiated MTU.
+// Writes larger than this may still succeed on some backends (as prepared
+// writes), but a peer that frames its own messages expects single-PDU writes.
+type WriteSizer interface {
+	MaxWriteLength() int
+}
+
+// L2CAPOpener is implemented by a [Device] whose backend can open L2CAP LE
+// credit-based connection-oriented channels. Not every backend supports them;
+// check with a type assertion.
+type L2CAPOpener interface {
+	// OpenL2CAP opens a channel to the peripheral's L2CAP server on psm,
+	// blocking until it is open or ctx is done. When ctx carries no deadline,
+	// a backend default timeout applies.
+	OpenL2CAP(ctx context.Context, psm uint16) (L2CAPChannel, error)
+}
+
+// L2CAPChannel is an open L2CAP connection-oriented channel. It is a byte
+// stream: some platforms (CoreBluetooth among them) do not preserve SDU
+// boundaries, so callers delimit their own messages. Read and Write may block;
+// Close unblocks them.
+type L2CAPChannel interface {
+	io.ReadWriteCloser
+
+	// PSM returns the PSM the channel is connected to.
+	PSM() uint16
 }
 
 // Service is a discovered GATT service on a connected Device.
